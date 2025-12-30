@@ -1,0 +1,161 @@
+#include <LovyanGFX.hpp>
+#include <IRremoteESP8266.h>
+#include <IRrecv.h>
+#include <IRsend.h>
+#include <IRutils.h>
+#include <vector>
+
+// --- 固定設定 [2025-12-30] ---
+const uint16_t kSendPin = 25; 
+const uint16_t kRecvPin = 32; 
+const int SPAM_COUNT = 27; // あなたの固定数字
+
+IRrecv irrecv(kRecvPin);
+IRsend irsend(kSendPin);
+decode_results results;
+
+struct IRData {
+  String name; uint64_t code; uint16_t bits; decode_type_t type;
+};
+std::vector<IRData> irList;
+int currentTab = 0; 
+int scrollY = 0; 
+int lastTouchY = -1;
+String broMessage = "V27 FUSION READY!";
+
+class LGFX : public lgfx::LGFX_Device {
+  lgfx::Panel_ST7796 _p; lgfx::Bus_SPI _b; lgfx::Light_PWM _l; lgfx::Touch_XPT2046 _t;
+public:
+  LGFX() {
+    { auto c = _b.config(); c.spi_host = HSPI_HOST; c.pin_sclk = 14; c.pin_mosi = 13; c.pin_miso = 12; c.pin_dc = 2; _b.config(c); _p.setBus(&_b); }
+    { auto c = _p.config(); c.memory_width = 320; c.memory_height = 480; c.panel_width = 320; c.panel_height = 480; c.pin_cs = 15; c.pin_rst = 4; _p.config(c); }
+    { auto c = _l.config(); c.pin_bl = 27; c.freq = 44100; _l.config(c); _p.setLight(&_l); }
+    { auto c = _t.config(); c.pin_int = 18; c.bus_shared = true; c.spi_host = HSPI_HOST; c.pin_sclk = 14; c.pin_mosi = 13; c.pin_miso = 12; c.pin_cs = 33; _t.config(c); _p.setTouch(&_t); }
+    setPanel(&_p);
+  }
+};
+LGFX lcd;
+
+void drawBlobman(int x, int y, String eye, String mouth) {
+  lcd.fillRect(x-40, y-80, 80, 15, TFT_WHITE);
+  lcd.fillRect(x-40, y-65, 15, 65, TFT_WHITE);
+  lcd.fillRect(x+25, y-65, 15, 65, TFT_WHITE);
+  lcd.fillRect(x-40, y, 80, 15, TFT_WHITE);
+  lcd.setTextColor(TFT_WHITE, TFT_BLACK);
+  lcd.setTextSize(2);
+  lcd.drawString(eye, x-15, y-45);
+  lcd.drawString(mouth, x-15, y-20);
+}
+
+void drawUI() {
+  lcd.startWrite();
+  lcd.clear(TFT_BLACK);
+  lcd.drawFastHLine(0, 40, 320, TFT_WHITE);
+  if (currentTab == 0) {
+    lcd.drawCenterString("V27 FUSION MENU", 160, 10);
+    drawBlobman(160, 240, "O O", "---");
+    lcd.drawRect(20, 300, 130, 80, TFT_WHITE);
+    lcd.drawCenterString("SCAN", 85, 330);
+    lcd.drawRect(170, 300, 130, 80, TFT_WHITE);
+    lcd.drawCenterString("KICK LIST", 235, 330);
+  } else {
+    lcd.drawCenterString("[ SIGNAL LIST ]", 160, 10);
+    for (int i = 0; i < (int)irList.size(); i++) {
+      int itemY = 80 + (i * 65) + scrollY;
+      if (itemY > 40 && itemY < 410) {
+        lcd.drawRect(10, itemY, 180, 50, TFT_WHITE);
+        lcd.drawString(irList[i].name, 20, itemY + 15);
+        // SENDボタン
+        lcd.drawRect(200, itemY, 50, 50, TFT_WHITE);
+        lcd.drawCenterString("S", 225, itemY + 15);
+        // SPAMボタン
+        lcd.drawRect(260, itemY, 50, 50, TFT_RED);
+        lcd.drawCenterString("SP", 285, itemY + 15);
+      }
+    }
+    lcd.fillRect(0, 410, 320, 70, TFT_BLACK);
+    lcd.drawFastHLine(0, 410, 320, TFT_WHITE);
+    lcd.drawRect(210, 420, 100, 50, TFT_WHITE);
+    lcd.drawCenterString("BACK", 260, 435);
+  }
+  lcd.drawString("bro: " + broMessage, 10, 455);
+  lcd.endWrite();
+}
+
+void setup() {
+  irrecv.enableIRIn();
+  irsend.begin();
+  
+  // 各メーカーのキック信号を追加
+  irList.push_back({"SONY POWER", 0xA90, 12, SONY});
+  irList.push_back({"LG POWER", 0x20DF10EF, 32, LG});
+  irList.push_back({"SAMSUNG PW", 0xE0E040BF, 32, SAMSUNG});
+  irList.push_back({"SHARP POWER", 0x41A2, 15, SHARP});
+  irList.push_back({"PANASONIC PW", 0x40040100BCBD, 48, PANASONIC});
+
+  lcd.init();
+  lcd.setRotation(0);
+  uint16_t calibrateData[8] = { 250, 3600, 250, 250, 3600, 3600, 3600, 250 };
+  lcd.setTouchCalibrate(calibrateData);
+  drawUI();
+}
+
+void loop() {
+  uint16_t tx, ty;
+  if (lcd.getTouch(&tx, &ty)) {
+    if (currentTab == 0) {
+      if (ty > 300 && ty < 380) {
+        if (tx < 150) { // SCAN
+          while(irrecv.decode(&results)) { irrecv.resume(); }
+          broMessage = "SCANNING..."; drawUI();
+          unsigned long start = millis();
+          while(millis() - start < 5000) {
+            if (irrecv.decode(&results)) {
+              String n = "CODE_" + String(irList.size());
+              irList.push_back({n, results.value, (uint16_t)results.bits, results.decode_type});
+              broMessage = "SAVED!"; drawUI(); delay(1000); break;
+            }
+          }
+          broMessage = "READY"; drawUI();
+        } else { // LIST
+          currentTab = 1; scrollY = 0; drawUI();
+        }
+      }
+    } else {
+      if (tx > 210 && ty > 420) { currentTab = 0; drawUI(); delay(200); return; }
+
+      if (ty > 40 && ty < 410) {
+        lastTouchY = -1;
+        for (int i = 0; i < (int)irList.size(); i++) {
+          int itemY = 80 + (i * 65) + scrollY;
+          if (ty >= itemY - 5 && ty <= itemY + 55) {
+            if (tx > 200 && tx < 250) { // Single SEND
+              irsend.send(irList[i].type, irList[i].code, irList[i].bits);
+              irrecv.enableIRIn();
+              broMessage = "SENT: " + irList[i].name;
+              drawUI();
+            } else if (tx > 255) { // SPAM (27 times)
+              broMessage = "SPAMMING..."; drawUI();
+              for(int s=0; s<SPAM_COUNT; s++) {
+                irsend.send(irList[i].type, irList[i].code, irList[i].bits);
+                delay(40); 
+              }
+              irrecv.enableIRIn();
+              broMessage = "SPAM DONE (27)";
+              drawUI();
+            }
+            delay(200);
+            return;
+          }
+        }
+      }
+      if (lastTouchY != -1) {
+        int move = ty - lastTouchY;
+        if (abs(move) > 2) { scrollY += move; drawUI(); }
+      }
+      lastTouchY = ty;
+    }
+  } else {
+    lastTouchY = -1;
+  }
+}
